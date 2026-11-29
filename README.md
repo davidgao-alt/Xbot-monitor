@@ -4,6 +4,9 @@ Watches the latest posts (including replies and retweets) from a list of X (Twit
 
 Data comes from the [SocialData API](https://socialdata.tools). The old version used nitter RSS, which no longer works.
 
+> **Production note:** the server currently runs `server/monitor-Xpost-ssh.py`, not `monitor.py`.
+> See [server/README.md](server/README.md) for what is deployed and how it differs.
+
 ## How it works
 
 Each run (triggered by cron or a systemd timer):
@@ -27,6 +30,7 @@ Each run (triggered by cron or a systemd timer):
 │   ├── accounts.json     # accounts to monitor
 │   └── keywords.json     # keywords to match
 ├── tests/                # unit tests
+├── server/               # script actually running in production (see server/README.md)
 ├── .env.example          # config template → copy to .env
 ├── requirements.txt
 └── data/                 # runtime state, created automatically, not in git
@@ -194,5 +198,14 @@ The tests make no network calls; SocialData and Telegram are mocked.
 A read-only inspection found that the existing server uses an older per-account SocialData script with a 24-hour window and a ten-post inspection cap. This repository already contains a newer implementation with grouped queries, pagination, incremental state and offline tests. The older production script was not copied over this implementation, and no server deployment was performed.
 
 Production credentials, account configuration, logs and seen-ID state are intentionally excluded from synchronization. Configure your own account list and environment locally. A dry run still calls SocialData and can consume API credits.
+
+## Server update (2026-11-29)
+
+The production script is now tracked in [`server/`](server/), without credentials or state. It was hardened
+without changing its fetch rules or daily API usage: keys moved to `.env`, HTTP 402 aborts the run with a
+Telegram alert, 504 is retried, failed fetches and failed Telegram sends trigger alerts, an optional
+healthchecks.io ping was added, the look-back window went from 24h to 25h, `seen_ids.json` keeps 30 days of
+timestamped IDs, and the log is rotated weekly. Details are in [server/README.md](server/README.md).
+Migrating production to `monitor.py` is still open.
 
 See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

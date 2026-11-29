@@ -1,0 +1,80 @@
+# Production server script
+
+`monitor-Xpost-ssh.py` is the script that actually runs on the production server (`/root/tronbot/`).
+It is **not** the same as `../monitor.py` in the repo root: it keeps the original fetch rules, which hold
+API usage at a known daily level. `monitor.py` is the newer grouped/incremental implementation and has
+not been deployed.
+
+No credentials, account list, logs or seen-ID state are stored here.
+
+## Fetch rules
+
+Runs once a day from cron. For every account in `accounts.json`:
+
+1. One SocialData search: `from:<account> include:nativeretweets since_time:<now - 25h>` (first page only, up to ~20 posts, no pagination).
+2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
+3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
+4. Send each match to Telegram as its own message. A post ID is recorded in `seen_ids.json` only after it was delivered.
+   Retweets are de-duplicated by the original post ID.
+
+The window is 25h, not 24h, so that cron start-time jitter can't drop posts at the boundary; the extra hour is
+covered by `seen_ids.json`, so nothing is sent twice.
+
+Typical daily usage: ~148 requests, 900-1,400 posts returned (about $0.2-0.3/day at $0.0002 per post), 40-50 Telegram messages.
+
+## Failure handling
+
+| Situation | Behaviour |
+| --- | --- |
+| SocialData HTTP 402 (balance empty) | Stop immediately, send a Telegram alert, exit code 1 |
+| HTTP 429 | Retry up to 3 times with backoff |
+| HTTP 500/502/503/504, network errors | Retry up to 3 times with backoff |
+| More than 20% of accounts failed to fetch | Telegram alert after the run |
+| Any Telegram message failed to send | Telegram alert after the run (the post is not marked as seen) |
+| `seen_ids.json` unreadable | Stop with an error and alert, instead of starting empty and re-sending everything |
+| Uncaught exception | Telegram alert, then the traceback goes to the log |
+
+Alerts go to `ALERT_CHAT_ID`, or to `TG_CHAT_ID` when that is empty.
+If `HEALTHCHECK_URL` is set, the script pings it on success and pings `<url>/fail` on failure.
+
+## seen_ids.json
+
+Format: `{"<post id>": <first-sent unix timestamp>, ...}`. Entries older than `SEEN_RETENTION_DAYS` (30) are pruned at the
+start of each run. The old plain-list format is still read; its entries are migrated with the current time, so nothing
+is pruned early. The previous version of the script can still read the new format (it iterates the keys).
+
+## Setup
+
+```bash
+mkdir -p /root/tronbot && cd /root/tronbot
+cp /path/to/Xbot-monitor/server/monitor-Xpost-ssh.py .
+cp /path/to/Xbot-monitor/server/.env.example .env && chmod 600 .env   # fill in the keys
+# accounts.json: JSON list of handles without @
+cp /path/to/Xbot-monitor/server/logrotate.conf /etc/logrotate.d/tronbot-xpost
+```
+
+crontab (server timezone is Asia/Hong_Kong):
+
+```cron
+0 9 * * * cd /root/tronbot && /usr/bin/python3 monitor-Xpost-ssh.py >> /root/tronbot/rss_test.log 2>&1
+```
+
+Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
+
+## Changelog
+
+### 2026-11-29
+
+Fetch rules and daily API usage kept the same; only robustness and housekeeping changed.
+
+- Keys moved from the script into `.env` (the old hard-coded token was removed too).
+- HTTP 402 aborts the run with an alert instead of requesting every remaining account; 504 is retried.
+- Failed fetches are counted separately from "no posts"; alerts for >20% failed accounts and Telegram send failures.
+- Optional healthchecks.io ping.
+- Look-back window 24h → 25h.
+- `seen_ids.json` stores first-sent timestamps and keeps 30 days.
+- logrotate config for the log file (weekly, 8 rotations, compressed).
+- `RUN SUMMARY` now also shows failed accounts, failed Telegram sends and the stored seen-ID count.
+
+Verified offline with mocked SocialData/Telegram: same input → same Telegram messages and the same number of
+SocialData requests as the previous version.
