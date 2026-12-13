@@ -14,13 +14,19 @@ Runs once a day from cron. For every account in `accounts.json`:
 1. One SocialData search: `from:<account> include:nativeretweets since_time:<now - 25h>` (first page only, up to ~20 posts, no pagination).
 2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
 3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
+   Keywords starting with `@` match as a substring. Every other keyword must not have a letter, digit or `_`
+   directly before or after it, so `tron` also matches `#TRON` and `$TRON` but not `electronic`.
+   Posts that don't match are written to the log as `[NOHIT] <account> | <link> | <text>`, so keyword changes
+   can be checked against real data.
 4. Send each match to Telegram as its own message. A post ID is recorded in `seen_ids.json` only after it was delivered.
    Retweets are de-duplicated by the original post ID.
+5. A match whose text is the same as an already-sent post (t.co links removed, whitespace and case ignored)
+   is skipped and logged as `[TEXT DUP]`. Its hash is stored in `seen_ids.json` as `text:<sha1>`.
 
 The window is 25h, not 24h, so that cron start-time jitter can't drop posts at the boundary; the extra hour is
 covered by `seen_ids.json`, so nothing is sent twice.
 
-Typical daily usage: ~148 requests, 900-1,400 posts returned (about $0.2-0.3/day at $0.0002 per post), 40-50 Telegram messages.
+Typical daily usage: ~148 requests, 900-1,400 posts returned (about $0.2-0.3/day at $0.0002 per post), 30-50 Telegram messages.
 
 ## Failure handling
 
@@ -62,6 +68,18 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-14
+
+Keyword and de-duplication changes; requests and API usage unchanged.
+
+- Removed redundant keywords `#tron`, `$tron`, `#trx`, `$trx`, `#usdt`, `$usdt` (already covered by the plain words).
+  Replayed against the 512 posts sent 2026-11-30 to 12-13: identical results.
+- `justin` → `justin sun`. In the same replay this drops 10 posts, all about other people named Justin
+  (Drake, Thaler, Davidson, ...).
+- Skip posts whose text was already sent. In the replay this drops 26 repeats (mostly the same reply posted
+  several times by the same account).
+- Log non-matching posts as `[NOHIT]`.
 
 ### 2026-11-29
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -58,19 +59,16 @@ SOCIALDATA_REQUEST_DELAY = 0.7
 
 TG_SEND_DELAY = 1.5
 
+# Plain words also match their #hashtag / $cashtag forms
+# (the match only requires no letter/digit/_ right before or after),
+# so "tron" already covers "#tron" and "$tron".
 KEYWORDS = [
     "tron",
-    "#tron",
-    "$tron",
     "trx",
-    "$trx",
-    "#trx",
     "trc20",
     "justinsuntron",
-    "justin",
+    "justin sun",
     "usdt",
-    "$usdt",
-    "#usdt",
     "@trondao",
     "@justinsuntron",
     "t3 fcu"
@@ -113,6 +111,21 @@ def keyword_hit(text: str) -> bool:
                 return True
 
     return False
+
+
+# =========================================================
+# TEXT DEDUPE
+# =========================================================
+
+def text_key(text: str) -> str:
+    """
+    Key for "same content" de-duplication: t.co links removed,
+    whitespace collapsed, case ignored. Stored in seen_ids
+    next to post IDs, with a "text:" prefix.
+    """
+    t = re.sub(r"https?://t\.co/\S+", "", text)
+    t = " ".join(t.split()).lower()
+    return "text:" + hashlib.sha1(t.encode("utf-8")).hexdigest()
 
 
 # =========================================================
@@ -507,6 +520,7 @@ def run():
     total_hits = 0
     total_sent = 0
     total_duplicates = 0
+    total_text_duplicates = 0
     total_tg_failed = 0
     failed_accounts = []
 
@@ -576,6 +590,18 @@ def run():
 
             # Keyword filter
             if not keyword_hit(text):
+                # Log non-matching posts so keywords can be evaluated later
+                one_line = " ".join(text.split())[:280]
+                print(f"[NOHIT] {acc} | {item['link']} | {one_line}")
+                continue
+
+            # Same content already sent (e.g. repeated quote posts)
+            tkey = text_key(text)
+
+            if tkey in seen_ids:
+                total_text_duplicates += 1
+                print(f"[TEXT DUP] {acc} {item['link']}")
+                seen_ids[dedupe_id] = int(time.time())
                 continue
 
             total_hits += 1
@@ -595,6 +621,7 @@ def run():
             if success:
 
                 seen_ids[dedupe_id] = int(time.time())
+                seen_ids[tkey] = int(time.time())
 
                 # Save immediately
                 save_seen(seen_ids)
@@ -626,6 +653,7 @@ def run():
         f"Tweets returned by API: {total_api_tweets}",
         f"Tweets checked: {total_checked}",
         f"Duplicates skipped: {total_duplicates}",
+        f"Same-text duplicates skipped: {total_text_duplicates}",
         f"Keyword hits: {total_hits}",
         f"Telegram sent: {total_sent}",
         f"Telegram failed: {total_tg_failed}",
