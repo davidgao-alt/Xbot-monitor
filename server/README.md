@@ -14,7 +14,7 @@ Runs once a day from cron. For every account in `accounts.json`:
 1. One SocialData search: `from:<account> include:nativeretweets since_time:<now - 25h>` (first page only, up to ~20 posts, no pagination).
 2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
 3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
-   Keywords starting with `@` match as a substring. Every other keyword must not have a letter, digit or `_`
+   Keywords starting with `@`, and Chinese keywords, match as a substring. Every other keyword must not have a letter, digit or `_`
    directly before or after it, so `tron` also matches `#TRON` and `$TRON` but not `electronic`.
    Posts that don't match are written to the log as `[NOHIT] <account> | <link> | <text>`, so keyword changes
    can be checked against real data.
@@ -77,6 +77,8 @@ Keyword and de-duplication changes; requests and API usage unchanged.
   Replayed against the 512 posts sent 2026-11-30 to 12-13: identical results.
 - `justin` → `justin sun`. In the same replay this drops 10 posts, all about other people named Justin
   (Drake, Thaler, Davidson, ...).
+- Added `yuchen sun` and `孙宇晨`. Keywords containing non-ASCII characters (Chinese) match as a substring,
+  since Chinese text has no word boundaries (`波场TRON创始人孙宇晨` matches).
 - Skip posts whose text was already sent. In the replay this drops 26 repeats (mostly the same reply posted
   several times by the same account).
 - Log non-matching posts as `[NOHIT]`.

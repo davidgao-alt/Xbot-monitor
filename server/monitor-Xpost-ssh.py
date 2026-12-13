@@ -68,6 +68,8 @@ KEYWORDS = [
     "trc20",
     "justinsuntron",
     "justin sun",
+    "yuchen sun",
+    "孙宇晨",
     "usdt",
     "@trondao",
     "@justinsuntron",
@@ -94,8 +96,8 @@ def keyword_hit(text: str) -> bool:
     for k in KEYWORDS:
         k_lower = k.lower()
 
-        # @mention -> substring match
-        if k_lower.startswith("@"):
+        # @mention, or Chinese (no word boundaries) -> substring match
+        if k_lower.startswith("@") or not k_lower.isascii():
             if k_lower in text_lower:
                 return True
 
