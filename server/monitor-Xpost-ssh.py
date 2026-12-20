@@ -78,6 +78,21 @@ MAX_LOOKBACK_HOURS = 72
 # run happened within this many hours
 RETRY_SKIP_IF_SUCCESS_WITHIN_HOURS = 20
 
+# Accounts that X leaves out of search results (search returns 0 posts
+# without an error); always fetched from the user timeline first
+TIMELINE_ONLY_ACCOUNTS = {"officialainft"}
+
+# An account whose fetch fails (both sources) is not skipped: it is
+# tried again at the end of the run, END_RETRY_ROUNDS times, waiting
+# END_RETRY_DELAY_SECONDS before each round. If it still fails it is
+# saved in state.json ("pending_accounts") and fetched by the next run,
+# including the --retry runs, from where it was left off.
+END_RETRY_ROUNDS = 2
+END_RETRY_DELAY_SECONDS = 60
+
+# Alert when an account has been failing for longer than this
+PENDING_ALERT_HOURS = 20
+
 
 SOCIALDATA_REQUEST_DELAY = 0.7
 
@@ -416,6 +431,9 @@ class Fetcher:
 
     def get(self, username, since_timestamp):
 
+        if username.lower() in TIMELINE_ONLY_ACCOUNTS:
+            return self.get_any(username, since_timestamp, ("timeline", "search"))
+
         if not self.primary_down:
             tweets = self._fetch(self.primary, username, since_timestamp)
 
@@ -438,6 +456,20 @@ class Fetcher:
             self.fallback_accounts.append(username)
 
         return tweets
+
+    def get_any(self, username, since_timestamp, order=None):
+        """
+        Try each source in order (default: primary, then the other one),
+        without touching the switch-over bookkeeping. Used for
+        timeline-only accounts and for end-of-run retries.
+        """
+        for source in order or (self.primary, self.secondary):
+            tweets = self._fetch(source, username, since_timestamp)
+            if tweets is not None:
+                if source == self.secondary and username.lower() not in TIMELINE_ONLY_ACCOUNTS:
+                    self.fallback_accounts.append(username)
+                return tweets
+        return None
 
 
 # =========================================================
@@ -625,7 +657,7 @@ def ping_healthcheck(fail=False, body=""):
 # RUN
 # =========================================================
 
-def run():
+def run(pending_only=False):
     print(f"\n########## RUN START {datetime.now().isoformat(timespec='seconds')} ##########")
 
     seen_ids = load_seen()
@@ -644,6 +676,22 @@ def run():
             f"duplicate account(s)"
         )
 
+    # Accounts that failed in an earlier run and still need fetching
+    state = load_state()
+    current = {a.lower() for a in accounts}
+    pending = {
+        k: v for k, v in state.get("pending_accounts", {}).items()
+        if k in current
+    }
+
+    if pending_only:
+        accounts = [a for a in accounts if a.lower() in pending]
+        if not accounts:
+            state["pending_accounts"] = {}
+            save_state(state)
+            return None, []
+        print(f"[PENDING] fetching {len(accounts)} account(s) that failed earlier: {', '.join(accounts)}")
+
     # Time window: normally LOOKBACK_HOURS; if the last successful
     # run is older than that (outage, failed day), reach back to it
     now = datetime.now(timezone.utc)
@@ -658,6 +706,14 @@ def run():
 
     cutoff = now - timedelta(hours=lookback_hours)
     since_timestamp = int(cutoff.timestamp())
+    oldest_allowed = int((now - timedelta(hours=MAX_LOOKBACK_HOURS)).timestamp())
+
+    def account_since(acc):
+        # A pending account starts where its failed fetch would have started
+        p = pending.get(acc.lower())
+        if not p:
+            return since_timestamp
+        return max(min(since_timestamp, p["since"]), oldest_allowed)
 
     fetcher = Fetcher()
 
@@ -669,17 +725,11 @@ def run():
     total_text_duplicates = 0
     total_tg_failed = 0
     failed_accounts = []
+    recovered_accounts = []
 
-    for acc in accounts:
-
-        tweets = fetcher.get(
-            acc,
-            since_timestamp
-        )
-
-        if tweets is None:
-            failed_accounts.append(acc)
-            tweets = []
+    def process(acc, tweets, cutoff):
+        nonlocal total_api_tweets, total_checked, total_hits, total_sent
+        nonlocal total_duplicates, total_text_duplicates, total_tg_failed
 
         total_api_tweets += len(tweets)
 
@@ -786,8 +836,56 @@ def run():
                     f"{dedupe_id} as seen"
                 )
 
+    def cutoff_for(acc):
+        return datetime.fromtimestamp(account_since(acc), timezone.utc)
+
+    deferred = []
+
+    for acc in accounts:
+
+        tweets = fetcher.get(acc, account_since(acc))
+
+        if tweets is None:
+            print(f"[DEFER] {acc}: fetch failed, will retry at the end of this run")
+            deferred.append(acc)
+        else:
+            process(acc, tweets, cutoff_for(acc))
+
         # Keep SocialData requests below rate limit
         time.sleep(SOCIALDATA_REQUEST_DELAY)
+
+    # Failed accounts are not skipped: try them again after the rest.
+    # If too many failed (SocialData itself is down), skip this; the
+    # whole run then counts as failed and the --retry runs redo it.
+    end_rounds = END_RETRY_ROUNDS
+    if accounts and len(deferred) > len(accounts) * FAILED_ACCOUNTS_ALERT_RATIO:
+        print(f"[END RETRY] skipped: {len(deferred)}/{len(accounts)} accounts failed, the --retry runs will redo the whole run")
+        end_rounds = 0
+
+    for rnd in range(1, end_rounds + 1):
+        if not deferred:
+            break
+
+        print(f"[END RETRY] round {rnd}: {len(deferred)} account(s), waiting {END_RETRY_DELAY_SECONDS}s")
+        time.sleep(END_RETRY_DELAY_SECONDS)
+
+        still_failing = []
+
+        for acc in deferred:
+            tweets = fetcher.get_any(acc, account_since(acc))
+
+            if tweets is None:
+                still_failing.append(acc)
+            else:
+                print(f"[END RETRY OK] {acc}")
+                recovered_accounts.append(acc)
+                process(acc, tweets, cutoff_for(acc))
+
+            time.sleep(SOCIALDATA_REQUEST_DELAY)
+
+        deferred = still_failing
+
+    failed_accounts = deferred
 
     # Final save
     save_seen(seen_ids)
@@ -795,7 +893,9 @@ def run():
     summary = "\n".join([
         "========== RUN SUMMARY ==========",
         f"Accounts: {len(accounts)}",
-        f"Failed accounts: {len(failed_accounts)}",
+        f"Failed accounts: {len(failed_accounts)}"
+        + (f" ({', '.join(failed_accounts[:20])}; will be fetched again by the next run)" if failed_accounts else ""),
+        f"Recovered by end-of-run retry: {len(recovered_accounts)}",
         f"Primary source: {fetcher.primary}",
         f"Fetched via {fetcher.secondary} fallback: {len(fetcher.fallback_accounts)}",
         f"Tweets returned by API: {total_api_tweets}",
@@ -814,7 +914,7 @@ def run():
 
     problems = []
 
-    if accounts and len(failed_accounts) > len(accounts) * FAILED_ACCOUNTS_ALERT_RATIO:
+    if not pending_only and accounts and len(failed_accounts) > len(accounts) * FAILED_ACCOUNTS_ALERT_RATIO:
         problems.append(
             f"{len(failed_accounts)}/{len(accounts)} accounts failed to fetch: "
             + ", ".join(failed_accounts[:20])
@@ -826,10 +926,34 @@ def run():
 
     fetch_ok = not (accounts and len(failed_accounts) > len(accounts) * FAILED_ACCOUNTS_ALERT_RATIO)
 
-    if fetch_ok:
-        state = load_state()
+    # Remember accounts that still failed, so the next run (including
+    # the --retry runs) fetches them from where they were left off
+    new_pending = dict(pending)
+    for acc in accounts:
+        if acc not in failed_accounts:
+            new_pending.pop(acc.lower(), None)
+    for acc in failed_accounts:
+        prev = pending.get(acc.lower(), {})
+        new_pending[acc.lower()] = {
+            "since": account_since(acc),
+            "first_failed": prev.get("first_failed", int(now.timestamp())),
+        }
+
+    long_failing = [
+        k for k, v in new_pending.items()
+        if now.timestamp() - v["first_failed"] > PENDING_ALERT_HOURS * 3600
+    ]
+    if long_failing and not pending_only:
+        problems.append(
+            f"{len(long_failing)} account(s) failing for more than {PENDING_ALERT_HOURS}h "
+            f"(renamed or suspended?): " + ", ".join(long_failing[:20])
+        )
+
+    state = load_state()
+    state["pending_accounts"] = new_pending
+    if fetch_ok and not pending_only:
         state["last_success_ts"] = int(now.timestamp())
-        save_state(state)
+    save_state(state)
 
     if fetcher.primary_down:
         print(f"[FALLBACK] SocialData {fetcher.primary} was failing; this run used {fetcher.secondary}")
@@ -866,14 +990,20 @@ def main():
 
     # --retry: used by the extra cron entries; only runs when the
     # last successful run is old (today's run failed or didn't run)
+    # If it did succeed, only accounts that failed in it are fetched.
+    pending_only = False
     if "--retry" in sys.argv:
-        last_ok = load_state().get("last_success_ts")
+        state = load_state()
+        last_ok = state.get("last_success_ts")
         if last_ok and time.time() - last_ok < RETRY_SKIP_IF_SUCCESS_WITHIN_HOURS * 3600:
-            return
-        print(f"\n[RETRY] last successful run: {datetime.fromtimestamp(last_ok).isoformat() if last_ok else 'never'}")
+            if not state.get("pending_accounts"):
+                return
+            pending_only = True
+        else:
+            print(f"\n[RETRY] last successful run: {datetime.fromtimestamp(last_ok).isoformat() if last_ok else 'never'}")
 
     try:
-        summary, problems = run()
+        summary, problems = run(pending_only=pending_only)
 
     except InsufficientBalance:
         alert("SocialData balance insufficient (HTTP 402). Run aborted, please top up.")
@@ -885,10 +1015,13 @@ def main():
         ping_healthcheck(fail=True, body=f"{type(e).__name__}: {e}")
         raise
 
+    if summary is None:
+        return
+
     if problems:
         alert("\n".join(problems))
         ping_healthcheck(fail=True, body=summary + "\n" + "\n".join(problems))
-    else:
+    elif not pending_only:
         ping_healthcheck(body=summary)
 
 

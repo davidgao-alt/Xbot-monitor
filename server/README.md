@@ -17,7 +17,15 @@ Runs once a day from cron (plus no-op retry entries, see below). For every accou
      native retweets). User IDs are looked up once and cached in `user_ids.json`.
 
    If the primary fails for an account, that account is tried on the fallback. After 3 accounts in a row fail on
-   the primary, the rest of the run uses the fallback directly.
+   the primary, the rest of the run uses the fallback directly. Accounts in `TIMELINE_ONLY_ACCOUNTS` always use
+   the timeline first: X leaves them out of search results, so search returns 0 posts for them without an error
+   (currently `OfficialAINFT`).
+
+   **A failed account is never just skipped.** If both endpoints fail for it, it is moved to the end of the run
+   and tried again (2 rounds, 60s apart). If it still fails, it is saved in `state.json` (`pending_accounts`)
+   with the start of its window, and the next run, including the 11:00/14:00/18:00 `--retry` runs, fetches it
+   from there (at most 72h back). An account that has been failing for more than 20h triggers an alert
+   (usually a renamed or suspended handle).
 2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
 3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
    Keywords starting with `@`, and Chinese keywords, match as a substring. Every other keyword must not have a letter, digit or `_`
@@ -36,11 +44,12 @@ covered by `seen_ids.json`, so nothing is sent twice.
 If the last successful run is more than 25h old, the window reaches back to it (+1h), capped at 72h, so a failed
 day is filled in by the next good run.
 
-**Retry runs.** `monitor-Xpost-ssh.py --retry` exits immediately (no API calls, no log output) if a successful run
-happened in the last 20h; otherwise it does a normal run with the catch-up window. A file lock (`monitor.lock`)
+**Retry runs.** `monitor-Xpost-ssh.py --retry` does a normal run with the catch-up window if there was no
+successful run in the last 20h. Otherwise it fetches only the pending accounts (see above), or exits immediately
+(no API calls, no log output) when there are none. A file lock (`monitor.lock`)
 keeps two runs from overlapping.
 
-Typical daily usage with the search default: ~143 requests, 900-1,400 posts returned (about $0.26/day at $0.0002
+Typical daily usage with the search default: ~138 requests, 900-1,400 posts returned (about $0.26/day at $0.0002
 per post), 30-50 Telegram messages. A day served by the timeline fallback costs about $0.6: a timeline page always
 holds ~20 posts, older ones included, and those are dropped locally (~2,900 posts/day).
 
@@ -52,7 +61,9 @@ holds ~20 posts, older ones included, and those are dropped locally (~2,900 post
 | Primary endpoint failing (e.g. search: "Failed to fetch data from Twitter") | That account is tried on the other endpoint; after 3 failed accounts in a row the run switches over |
 | HTTP 429 | Retry up to 3 times with backoff |
 | HTTP 500/502/503/504, network errors | Retry up to 3 times with backoff |
-| More than 20% of accounts failed to fetch | Telegram alert after the run |
+| One account fails on both endpoints | Retried at the end of the run (2 rounds, 60s apart); if still failing, fetched by the next run from where it was left off |
+| An account failing for more than 20h | Telegram alert (check whether it was renamed or suspended) |
+| More than 20% of accounts failed to fetch | Telegram alert after the run; no end-of-run retries, the `--retry` runs redo the whole run |
 | Any Telegram message failed to send | Telegram alert after the run (the post is not marked as seen) |
 | `seen_ids.json` unreadable | Stop with an error and alert, instead of starting empty and re-sending everything |
 | Uncaught exception | Telegram alert, then the traceback goes to the log |
@@ -86,6 +97,17 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-21
+
+- A failed account is no longer skipped: it is retried at the end of the run, then kept in `state.json`
+  (`pending_accounts`) and fetched by the next run, including the `--retry` runs, from where it was left off.
+  Alert if an account keeps failing for more than 20h.
+- `TIMELINE_ONLY_ACCOUNTS`: `OfficialAINFT` posts daily, but search returned 0 posts for it on all of
+  2026-11-30 to 12-19; it is now fetched from the timeline.
+- Accounts (server list): removed 8 that stopped posting (blockchaindaily, crypto, FortuneCrypto, ForbesCrypto,
+  druhgist, CTDG_DevHub, Bitnomial, stablecoininfo); added USDDecentralize, TronLinkWallet, WinkLink_Oracle.
+  138 accounts.
 
 ### 2026-12-20 (evening)
 
