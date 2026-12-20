@@ -11,11 +11,13 @@ No credentials, account list, logs or seen-ID state are stored here.
 
 Runs once a day from cron (plus no-op retry entries, see below). For every account in `accounts.json`:
 
-1. One SocialData search: `from:<account> include:nativeretweets since_time:<now - 25h>` (first page only, up to ~20 posts, no pagination).
-   If search fails for 3 accounts in a row, the rest of the run uses the account's timeline instead
-   (`/twitter/user/<id>/tweets-and-replies`, first page, ~20 posts, includes replies and native retweets).
-   A single account that fails on search is also retried once via its timeline. User IDs are looked up once and
-   cached in `user_ids.json`.
+1. Fetch the account's recent posts. `PRIMARY_SOURCE` picks the endpoint; the other one is the fallback.
+   - `timeline` (default since 2026-12-20): `/twitter/user/<id>/tweets-and-replies`, first page (~20 posts,
+     includes replies and native retweets). User IDs are looked up once and cached in `user_ids.json`.
+   - `search`: `from:<account> include:nativeretweets since_time:<now - 25h>`, first page only.
+
+   If the primary fails for an account, that account is tried on the fallback. After 3 accounts in a row fail on
+   the primary, the rest of the run uses the fallback directly.
 2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
 3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
    Keywords starting with `@`, and Chinese keywords, match as a substring. Every other keyword must not have a letter, digit or `_`
@@ -38,16 +40,17 @@ day is filled in by the next good run.
 happened in the last 20h; otherwise it does a normal run with the catch-up window. A file lock (`monitor.lock`)
 keeps two runs from overlapping.
 
-Typical daily usage: ~148 requests, 900-1,400 posts returned (about $0.2-0.3/day at $0.0002 per post), 30-50 Telegram messages.
-On a day the timeline fallback is used: up to ~20 posts per account (~3,000 posts, about $0.6), because a timeline
-page is not limited to the window; older posts are dropped locally.
+Typical daily usage with the timeline default: ~143 requests, ~2,900 posts returned (about $0.6/day at $0.0002
+per post), 30-50 Telegram messages. A timeline page always holds ~20 posts, older ones included, and those are
+dropped locally; search returned only posts inside the window (900-1,400/day, about $0.26/day) but was down for a
+whole day on 2026-12-20.
 
 ## Failure handling
 
 | Situation | Behaviour |
 | --- | --- |
 | SocialData HTTP 402 (balance empty) | Stop immediately, send a Telegram alert, exit code 1 |
-| Search failing (e.g. "Failed to fetch data from Twitter") | Switch to timelines after 3 failed accounts in a row |
+| Primary endpoint failing (e.g. search: "Failed to fetch data from Twitter") | That account is tried on the other endpoint; after 3 failed accounts in a row the run switches over |
 | HTTP 429 | Retry up to 3 times with backoff |
 | HTTP 500/502/503/504, network errors | Retry up to 3 times with backoff |
 | More than 20% of accounts failed to fetch | Telegram alert after the run |
@@ -84,6 +87,13 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-20 (later)
+
+- Default source switched from search to the user timeline (`PRIMARY_SOURCE = "timeline"`); search is now the fallback.
+  Cost roughly doubles (~$0.26 → ~$0.6/day). Coverage per account is the same: one page of the latest ~20 posts,
+  filtered to the window, latest 10 inspected.
+- Removed 5 handles that no longer resolve (not found / suspended) from the server's account list.
 
 ### 2026-12-20
 

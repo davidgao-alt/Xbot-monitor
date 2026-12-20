@@ -58,9 +58,16 @@ SEEN_RETENTION_DAYS = 30
 # A run counts as successful (for catch-up / --retry) below this.
 FAILED_ACCOUNTS_ALERT_RATIO = 0.2
 
-# After this many accounts in a row fail on search, switch the
-# rest of the run to the user-timeline endpoint
-SEARCH_FAILS_BEFORE_FALLBACK = 3
+# Where posts come from:
+#   "timeline": /twitter/user/<id>/tweets-and-replies (default since
+#               2026-12-20, when search was down for a whole day)
+#   "search":   /twitter/search from:<account> since_time:...
+# The other one is used as fallback.
+PRIMARY_SOURCE = "timeline"
+
+# After this many accounts in a row fail on the primary source,
+# switch the rest of the run to the other source
+PRIMARY_FAILS_BEFORE_SWITCH = 3
 
 # Catch-up: if the last successful run is older than the normal
 # window, look back to it (+1h), but never more than this
@@ -290,7 +297,7 @@ def tweets_from(data):
 
 def search_tweets(username, since_timestamp):
     """
-    Primary source: one search page of tweets/replies/native
+    One search page of tweets/replies/native
     retweets from this account since since_timestamp.
     Returns a list, or None on failure.
     """
@@ -357,7 +364,7 @@ def resolve_user_id(username, user_ids):
 
 def timeline_tweets(username, user_ids):
     """
-    Fallback source, used when search is failing: the first page
+    The first page
     (~20 posts) of the account's tweets-and-replies timeline.
     Includes native retweets and replies, like the search.
     Older posts are dropped later by the local cutoff check.
@@ -385,36 +392,46 @@ def timeline_tweets(username, user_ids):
 
 class Fetcher:
     """
-    Search first; when search keeps failing, switch the rest of
-    the run to the timeline endpoint instead of spending ~18s of
-    retries per account on a search that is down.
+    Fetch one account's recent posts from the primary source
+    (PRIMARY_SOURCE); if that fails, try the other source for
+    that account. When the primary source fails for
+    PRIMARY_FAILS_BEFORE_SWITCH accounts in a row, use the other
+    source directly for the rest of the run instead of spending
+    ~18s of retries per account on an endpoint that is down.
     """
 
     def __init__(self):
-        self.search_down = False
-        self.search_fail_streak = 0
         self.user_ids = load_user_ids()
+        self.primary = PRIMARY_SOURCE
+        self.secondary = "search" if PRIMARY_SOURCE == "timeline" else "timeline"
+        self.primary_down = False
+        self.fail_streak = 0
         self.fallback_accounts = []
+
+    def _fetch(self, source, username, since_timestamp):
+        if source == "timeline":
+            return timeline_tweets(username, self.user_ids)
+        return search_tweets(username, since_timestamp)
 
     def get(self, username, since_timestamp):
 
-        if not self.search_down:
-            tweets = search_tweets(username, since_timestamp)
+        if not self.primary_down:
+            tweets = self._fetch(self.primary, username, since_timestamp)
 
             if tweets is not None:
-                self.search_fail_streak = 0
+                self.fail_streak = 0
                 return tweets
 
-            self.search_fail_streak += 1
+            self.fail_streak += 1
 
-            if self.search_fail_streak >= SEARCH_FAILS_BEFORE_FALLBACK:
-                self.search_down = True
+            if self.fail_streak >= PRIMARY_FAILS_BEFORE_SWITCH:
+                self.primary_down = True
                 print(
-                    f"[FALLBACK] search failed for {self.search_fail_streak} "
-                    f"accounts in a row, using timelines for the rest of this run"
+                    f"[FALLBACK] {self.primary} failed for {self.fail_streak} "
+                    f"accounts in a row, using {self.secondary} for the rest of this run"
                 )
 
-        tweets = timeline_tweets(username, self.user_ids)
+        tweets = self._fetch(self.secondary, username, since_timestamp)
 
         if tweets is not None:
             self.fallback_accounts.append(username)
@@ -778,7 +795,8 @@ def run():
         "========== RUN SUMMARY ==========",
         f"Accounts: {len(accounts)}",
         f"Failed accounts: {len(failed_accounts)}",
-        f"Fetched via timeline fallback: {len(fetcher.fallback_accounts)}",
+        f"Primary source: {fetcher.primary}",
+        f"Fetched via {fetcher.secondary} fallback: {len(fetcher.fallback_accounts)}",
         f"Tweets returned by API: {total_api_tweets}",
         f"Tweets checked: {total_checked}",
         f"Duplicates skipped: {total_duplicates}",
@@ -812,8 +830,8 @@ def run():
         state["last_success_ts"] = int(now.timestamp())
         save_state(state)
 
-    if fetcher.search_down:
-        print("[FALLBACK] SocialData search was failing; this run used user timelines")
+    if fetcher.primary_down:
+        print(f"[FALLBACK] SocialData {fetcher.primary} was failing; this run used {fetcher.secondary}")
 
     return summary, problems
 
