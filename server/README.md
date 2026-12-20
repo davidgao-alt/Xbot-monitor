@@ -9,9 +9,13 @@ No credentials, account list, logs or seen-ID state are stored here.
 
 ## Fetch rules
 
-Runs once a day from cron. For every account in `accounts.json`:
+Runs once a day from cron (plus no-op retry entries, see below). For every account in `accounts.json`:
 
 1. One SocialData search: `from:<account> include:nativeretweets since_time:<now - 25h>` (first page only, up to ~20 posts, no pagination).
+   If search fails for 3 accounts in a row, the rest of the run uses the account's timeline instead
+   (`/twitter/user/<id>/tweets-and-replies`, first page, ~20 posts, includes replies and native retweets).
+   A single account that fails on search is also retried once via its timeline. User IDs are looked up once and
+   cached in `user_ids.json`.
 2. Keep posts inside the 25h window, newest first, and inspect only the latest `MAX_TWEETS_PER_ACCOUNT` (10).
 3. Match keywords (`KEYWORDS` in the script) against the post text; for native retweets, against the original post.
    Keywords starting with `@`, and Chinese keywords, match as a substring. Every other keyword must not have a letter, digit or `_`
@@ -26,13 +30,24 @@ Runs once a day from cron. For every account in `accounts.json`:
 The window is 25h, not 24h, so that cron start-time jitter can't drop posts at the boundary; the extra hour is
 covered by `seen_ids.json`, so nothing is sent twice.
 
+**Catch-up.** A run with at most 20% failed accounts records its time in `state.json` (`last_success_ts`).
+If the last successful run is more than 25h old, the window reaches back to it (+1h), capped at 72h, so a failed
+day is filled in by the next good run.
+
+**Retry runs.** `monitor-Xpost-ssh.py --retry` exits immediately (no API calls, no log output) if a successful run
+happened in the last 20h; otherwise it does a normal run with the catch-up window. A file lock (`monitor.lock`)
+keeps two runs from overlapping.
+
 Typical daily usage: ~148 requests, 900-1,400 posts returned (about $0.2-0.3/day at $0.0002 per post), 30-50 Telegram messages.
+On a day the timeline fallback is used: up to ~20 posts per account (~3,000 posts, about $0.6), because a timeline
+page is not limited to the window; older posts are dropped locally.
 
 ## Failure handling
 
 | Situation | Behaviour |
 | --- | --- |
 | SocialData HTTP 402 (balance empty) | Stop immediately, send a Telegram alert, exit code 1 |
+| Search failing (e.g. "Failed to fetch data from Twitter") | Switch to timelines after 3 failed accounts in a row |
 | HTTP 429 | Retry up to 3 times with backoff |
 | HTTP 500/502/503/504, network errors | Retry up to 3 times with backoff |
 | More than 20% of accounts failed to fetch | Telegram alert after the run |
@@ -63,11 +78,27 @@ crontab (server timezone is Asia/Hong_Kong):
 
 ```cron
 0 9 * * * cd /root/tronbot && /usr/bin/python3 monitor-Xpost-ssh.py >> /root/tronbot/rss_test.log 2>&1
+0 11,14,18 * * * cd /root/tronbot && /usr/bin/python3 monitor-Xpost-ssh.py --retry >> /root/tronbot/rss_test.log 2>&1
 ```
 
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-20
+
+On 2026-12-20 SocialData's search endpoint returned HTTP 500 ("Failed to fetch data from Twitter") for every
+query, while its user and timeline endpoints kept working. 147/148 accounts failed and nothing was sent.
+
+- Fallback to the user timeline endpoint when search fails (switches after 3 consecutive search failures).
+- Catch-up window from the last successful run (`state.json`), capped at 72h.
+- `--retry` mode plus cron entries at 11:00, 14:00 and 18:00; they do nothing unless the last successful run is older than 20h.
+- File lock against overlapping runs.
+- `RUN SUMMARY` shows how many accounts were fetched via the fallback.
+
+Backfill run the same morning (search still down): 143/148 accounts fetched via timelines, 26 posts sent, window
+26.9h back to the previous successful run. The 5 failures are handles that no longer resolve (not found /
+suspended); search had returned 0 posts for them on every previous day.
 
 ### 2026-12-14
 

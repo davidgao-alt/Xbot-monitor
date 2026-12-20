@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -42,6 +43,8 @@ HEALTHCHECK_URL = ENV.get("HEALTHCHECK_URL", "")
 
 ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts.json")
 SEEN_FILE = os.path.join(BASE_DIR, "seen_ids.json")
+STATE_FILE = os.path.join(BASE_DIR, "state.json")
+USER_IDS_FILE = os.path.join(BASE_DIR, "user_ids.json")
 
 # Cron runs every 24h; 1h overlap covers start-time jitter.
 # Overlap cannot cause repeat pushes because of seen_ids.
@@ -51,8 +54,21 @@ MAX_TWEETS_PER_ACCOUNT = 10
 # Keep seen ids for this many days (lookback is only 25h)
 SEEN_RETENTION_DAYS = 30
 
-# Alert if more than this fraction of accounts failed to fetch
+# Alert if more than this fraction of accounts failed to fetch.
+# A run counts as successful (for catch-up / --retry) below this.
 FAILED_ACCOUNTS_ALERT_RATIO = 0.2
+
+# After this many accounts in a row fail on search, switch the
+# rest of the run to the user-timeline endpoint
+SEARCH_FAILS_BEFORE_FALLBACK = 3
+
+# Catch-up: if the last successful run is older than the normal
+# window, look back to it (+1h), but never more than this
+MAX_LOOKBACK_HOURS = 72
+
+# --retry runs (extra cron entries) do nothing if a successful
+# run happened within this many hours
+RETRY_SKIP_IF_SUCCESS_WITHIN_HOURS = 20
 
 
 SOCIALDATA_REQUEST_DELAY = 0.7
@@ -205,107 +221,205 @@ class InsufficientBalance(Exception):
     pass
 
 
-def get_recent_tweets(username, since_timestamp):
-    """
-    Fetch tweets/replies/native retweets from this account
-    posted during the lookback window.
+SD_BASE = "https://api.socialdata.tools"
 
-    Returns a list on success, None on failure.
+
+def sd_get(path, params, label):
+    """
+    GET a SocialData endpoint with retries.
+
+    Returns the parsed JSON on success, None on failure.
     Raises InsufficientBalance on HTTP 402.
     """
-
-    url = "https://api.socialdata.tools/twitter/search"
-
-    query = (
-        f"from:{username} "
-        f"include:nativeretweets "
-        f"since_time:{since_timestamp}"
-    )
-
-    params = {
-        "query": query,
-        "type": "Latest"
-    }
 
     for attempt in range(3):
 
         try:
             r = session.get(
-                url,
+                SD_BASE + path,
                 headers=SOCIALDATA_HEADERS,
                 params=params,
                 timeout=30
             )
 
-            # Success
             if r.status_code == 200:
-                data = r.json()
-
-                if isinstance(data, dict):
-                    tweets = data.get("tweets", [])
-                elif isinstance(data, list):
-                    tweets = data
-                else:
-                    tweets = []
-
-                print(
-                    f"[SD OK] {username} "
-                    f"returned={len(tweets)}"
-                )
-
-                return tweets
+                return r.json()
 
             # Balance insufficient -> abort the whole run
             if r.status_code == 402:
-                print(
-                    "[SD ERROR] Insufficient SocialData balance"
-                )
+                print("[SD ERROR] Insufficient SocialData balance")
                 raise InsufficientBalance(r.text[:300])
 
             # Rate limited
             if r.status_code == 429:
                 wait = 5 * (attempt + 1)
-
-                print(
-                    f"[SD 429] {username} "
-                    f"waiting {wait}s"
-                )
-
+                print(f"[SD 429] {label} waiting {wait}s")
                 time.sleep(wait)
                 continue
 
             # Temporary server errors
             if r.status_code in (500, 502, 503, 504):
                 wait = 3 * (attempt + 1)
-
-                print(
-                    f"[SD {r.status_code}] "
-                    f"{username} retry in {wait}s"
-                )
-
+                print(f"[SD {r.status_code}] {label} retry in {wait}s")
                 time.sleep(wait)
                 continue
 
             print(
-                f"[SD ERROR] {username} "
+                f"[SD ERROR] {label} "
                 f"status={r.status_code} "
                 f"response={r.text[:300]}"
             )
-
             return None
 
         except requests.RequestException as e:
             wait = 3 * (attempt + 1)
-
-            print(
-                f"[SD NETWORK ERROR] {username}: {e}"
-            )
-
+            print(f"[SD NETWORK ERROR] {label}: {e}")
             time.sleep(wait)
 
-    print(f"[SD FAILED] {username}")
-
+    print(f"[SD FAILED] {label}")
     return None
+
+
+def tweets_from(data):
+    if isinstance(data, dict):
+        return data.get("tweets", []) or []
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def search_tweets(username, since_timestamp):
+    """
+    Primary source: one search page of tweets/replies/native
+    retweets from this account since since_timestamp.
+    Returns a list, or None on failure.
+    """
+    query = (
+        f"from:{username} "
+        f"include:nativeretweets "
+        f"since_time:{since_timestamp}"
+    )
+
+    data = sd_get(
+        "/twitter/search",
+        {"query": query, "type": "Latest"},
+        username
+    )
+
+    if data is None:
+        return None
+
+    tweets = tweets_from(data)
+    print(f"[SD OK] {username} returned={len(tweets)}")
+    return tweets
+
+
+# ---------- fallback: user timeline ----------
+
+def load_user_ids():
+    try:
+        with open(USER_IDS_FILE) as f:
+            return {k.lower(): str(v) for k, v in json.load(f).items()}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"[USER IDS] unreadable, starting empty: {e}")
+        return {}
+
+
+def save_user_ids(ids):
+    tmp = USER_IDS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(ids, f, indent=2, sort_keys=True)
+    os.replace(tmp, USER_IDS_FILE)
+
+
+def resolve_user_id(username, user_ids):
+    """
+    Username -> numeric id, cached in user_ids.json so each
+    account is looked up at most once.
+    """
+    key = username.lower()
+
+    if key in user_ids:
+        return user_ids[key]
+
+    data = sd_get(f"/twitter/user/{username}", None, f"{username} (user lookup)")
+
+    if not isinstance(data, dict) or not (data.get("id_str") or data.get("id")):
+        return None
+
+    uid = str(data.get("id_str") or data.get("id"))
+    user_ids[key] = uid
+    save_user_ids(user_ids)
+    return uid
+
+
+def timeline_tweets(username, user_ids):
+    """
+    Fallback source, used when search is failing: the first page
+    (~20 posts) of the account's tweets-and-replies timeline.
+    Includes native retweets and replies, like the search.
+    Older posts are dropped later by the local cutoff check.
+    Returns a list, or None on failure.
+    """
+    uid = resolve_user_id(username, user_ids)
+
+    if not uid:
+        print(f"[TL FAILED] {username}: could not resolve user id")
+        return None
+
+    data = sd_get(
+        f"/twitter/user/{uid}/tweets-and-replies",
+        None,
+        f"{username} (timeline)"
+    )
+
+    if data is None:
+        return None
+
+    tweets = tweets_from(data)
+    print(f"[TL OK] {username} returned={len(tweets)}")
+    return tweets
+
+
+class Fetcher:
+    """
+    Search first; when search keeps failing, switch the rest of
+    the run to the timeline endpoint instead of spending ~18s of
+    retries per account on a search that is down.
+    """
+
+    def __init__(self):
+        self.search_down = False
+        self.search_fail_streak = 0
+        self.user_ids = load_user_ids()
+        self.fallback_accounts = []
+
+    def get(self, username, since_timestamp):
+
+        if not self.search_down:
+            tweets = search_tweets(username, since_timestamp)
+
+            if tweets is not None:
+                self.search_fail_streak = 0
+                return tweets
+
+            self.search_fail_streak += 1
+
+            if self.search_fail_streak >= SEARCH_FAILS_BEFORE_FALLBACK:
+                self.search_down = True
+                print(
+                    f"[FALLBACK] search failed for {self.search_fail_streak} "
+                    f"accounts in a row, using timelines for the rest of this run"
+                )
+
+        tweets = timeline_tweets(username, self.user_ids)
+
+        if tweets is not None:
+            self.fallback_accounts.append(username)
+
+        return tweets
 
 
 # =========================================================
@@ -512,10 +626,22 @@ def run():
             f"duplicate account(s)"
         )
 
-    # Time window
+    # Time window: normally LOOKBACK_HOURS; if the last successful
+    # run is older than that (outage, failed day), reach back to it
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=LOOKBACK_HOURS)
+    lookback_hours = LOOKBACK_HOURS
+    last_ok = load_state().get("last_success_ts")
+
+    if last_ok:
+        since_last = (now.timestamp() - last_ok) / 3600 + 1
+        if since_last > lookback_hours:
+            lookback_hours = min(since_last, MAX_LOOKBACK_HOURS)
+            print(f"[CATCH-UP] last success {since_last - 1:.1f}h ago, lookback {lookback_hours:.1f}h")
+
+    cutoff = now - timedelta(hours=lookback_hours)
     since_timestamp = int(cutoff.timestamp())
+
+    fetcher = Fetcher()
 
     total_api_tweets = 0
     total_checked = 0
@@ -528,7 +654,7 @@ def run():
 
     for acc in accounts:
 
-        tweets = get_recent_tweets(
+        tweets = fetcher.get(
             acc,
             since_timestamp
         )
@@ -652,6 +778,7 @@ def run():
         "========== RUN SUMMARY ==========",
         f"Accounts: {len(accounts)}",
         f"Failed accounts: {len(failed_accounts)}",
+        f"Fetched via timeline fallback: {len(fetcher.fallback_accounts)}",
         f"Tweets returned by API: {total_api_tweets}",
         f"Tweets checked: {total_checked}",
         f"Duplicates skipped: {total_duplicates}",
@@ -678,10 +805,54 @@ def run():
     if total_tg_failed:
         problems.append(f"{total_tg_failed} Telegram message(s) failed to send")
 
+    fetch_ok = not (accounts and len(failed_accounts) > len(accounts) * FAILED_ACCOUNTS_ALERT_RATIO)
+
+    if fetch_ok:
+        state = load_state()
+        state["last_success_ts"] = int(now.timestamp())
+        save_state(state)
+
+    if fetcher.search_down:
+        print("[FALLBACK] SocialData search was failing; this run used user timelines")
+
     return summary, problems
 
 
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"[STATE] unreadable, ignoring: {e}")
+        return {}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
 def main():
+    # Never run two copies at once (e.g. a manual run overlapping a cron run)
+    lock = open(os.path.join(BASE_DIR, "monitor.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"[LOCK] another run is in progress, exiting ({datetime.now().isoformat(timespec='seconds')})")
+        return
+
+    # --retry: used by the extra cron entries; only runs when the
+    # last successful run is old (today's run failed or didn't run)
+    if "--retry" in sys.argv:
+        last_ok = load_state().get("last_success_ts")
+        if last_ok and time.time() - last_ok < RETRY_SKIP_IF_SUCCESS_WITHIN_HOURS * 3600:
+            return
+        print(f"\n[RETRY] last successful run: {datetime.fromtimestamp(last_ok).isoformat() if last_ok else 'never'}")
+
     try:
         summary, problems = run()
 
