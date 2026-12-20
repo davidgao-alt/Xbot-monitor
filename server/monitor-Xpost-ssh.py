@@ -59,11 +59,12 @@ SEEN_RETENTION_DAYS = 30
 FAILED_ACCOUNTS_ALERT_RATIO = 0.2
 
 # Where posts come from:
-#   "timeline": /twitter/user/<id>/tweets-and-replies (default since
-#               2026-12-20, when search was down for a whole day)
-#   "search":   /twitter/search from:<account> since_time:...
+#   "search":   /twitter/search from:<account> since_time:... (default;
+#               returns only posts inside the window, so it is cheaper)
+#   "timeline": /twitter/user/<id>/tweets-and-replies (~20 posts per
+#               account; used when search fails, as on 2026-12-20)
 # The other one is used as fallback.
-PRIMARY_SOURCE = "timeline"
+PRIMARY_SOURCE = "search"
 
 # After this many accounts in a row fail on the primary source,
 # switch the rest of the run to the other source

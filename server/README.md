@@ -12,9 +12,9 @@ No credentials, account list, logs or seen-ID state are stored here.
 Runs once a day from cron (plus no-op retry entries, see below). For every account in `accounts.json`:
 
 1. Fetch the account's recent posts. `PRIMARY_SOURCE` picks the endpoint; the other one is the fallback.
-   - `timeline` (default since 2026-12-20): `/twitter/user/<id>/tweets-and-replies`, first page (~20 posts,
-     includes replies and native retweets). User IDs are looked up once and cached in `user_ids.json`.
-   - `search`: `from:<account> include:nativeretweets since_time:<now - 25h>`, first page only.
+   - `search` (default): `from:<account> include:nativeretweets since_time:<now - 25h>`, first page only.
+   - `timeline` (fallback): `/twitter/user/<id>/tweets-and-replies`, first page (~20 posts, includes replies and
+     native retweets). User IDs are looked up once and cached in `user_ids.json`.
 
    If the primary fails for an account, that account is tried on the fallback. After 3 accounts in a row fail on
    the primary, the rest of the run uses the fallback directly.
@@ -40,10 +40,9 @@ day is filled in by the next good run.
 happened in the last 20h; otherwise it does a normal run with the catch-up window. A file lock (`monitor.lock`)
 keeps two runs from overlapping.
 
-Typical daily usage with the timeline default: ~143 requests, ~2,900 posts returned (about $0.6/day at $0.0002
-per post), 30-50 Telegram messages. A timeline page always holds ~20 posts, older ones included, and those are
-dropped locally; search returned only posts inside the window (900-1,400/day, about $0.26/day) but was down for a
-whole day on 2026-12-20.
+Typical daily usage with the search default: ~143 requests, 900-1,400 posts returned (about $0.26/day at $0.0002
+per post), 30-50 Telegram messages. A day served by the timeline fallback costs about $0.6: a timeline page always
+holds ~20 posts, older ones included, and those are dropped locally (~2,900 posts/day).
 
 ## Failure handling
 
@@ -87,6 +86,12 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-20 (evening)
+
+- Search was working again by 15:00, so the default is back to search (`PRIMARY_SOURCE = "search"`, ~$0.26/day).
+  The user timeline stays as the fallback: per account if search fails, and for the rest of the run after
+  3 failed accounts in a row.
 
 ### 2026-12-20 (later)
 
