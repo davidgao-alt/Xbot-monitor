@@ -49,7 +49,7 @@ successful run in the last 20h. Otherwise it fetches only the pending accounts (
 (no API calls, no log output) when there are none. A file lock (`monitor.lock`)
 keeps two runs from overlapping.
 
-Typical daily usage with the search default: ~138 requests, 900-1,400 posts returned (about $0.26/day at $0.0002
+Typical daily usage with the search default: ~144 requests, 900-1,400 posts returned (about $0.26/day at $0.0002
 per post), 30-50 Telegram messages. A day served by the timeline fallback costs about $0.6: a timeline page always
 holds ~20 posts, older ones included, and those are dropped locally (~2,900 posts/day).
 
@@ -97,6 +97,13 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-22
+
+- Accounts (server list): added coinsbee, Crypto_Briefing, alifarhat79, BitcoinCom, Benzinga, WallStreetMav,
+  blockchain (accounts and outlets from the PR team's coverage). Removed `CryptoRank_io`, a duplicate of
+  `cryptorank_io` that was fetched twice. 144 accounts.
+- Duplicate handles in `accounts.json` are now detected case-insensitively (X handles are case-insensitive).
 
 ### 2026-12-21
 

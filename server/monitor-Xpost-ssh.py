@@ -666,8 +666,12 @@ def run(pending_only=False):
     with open(ACCOUNTS_FILE, "r") as f:
         raw_accounts = json.load(f)
 
-    # Remove duplicate usernames while preserving order
-    accounts = list(dict.fromkeys(raw_accounts))
+    # Remove duplicate usernames (X handles are case-insensitive)
+    # while preserving order
+    accounts = []
+    for a in raw_accounts:
+        if a.lower() not in {x.lower() for x in accounts}:
+            accounts.append(a)
 
     if len(accounts) != len(raw_accounts):
         print(
