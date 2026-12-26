@@ -68,7 +68,16 @@ holds ~20 posts, older ones included, and those are dropped locally (~2,900 post
 | `seen_ids.json` unreadable | Stop with an error and alert, instead of starting empty and re-sending everything |
 | Uncaught exception | Telegram alert, then the traceback goes to the log |
 
-Alerts go to `ALERT_CHAT_ID`, or to `TG_CHAT_ID` when that is empty.
+Alerts go to `ALERT_CHAT_ID`, or to `TG_CHAT_ID` when that is empty. If the alert group has a different bot, set
+`ALERT_BOT_TOKEN` too (default: `TG_BOT_TOKEN`). Format:
+
+```
+🚨 High X Monitor Error Detected
+[2026-12-26T01:00:00.000Z] [Production] High X Monitor Error: 1/3 accounts failed to fetch: c
+Stack: HTTP 500: ...
+    at GET /twitter/user/c [c (user lookup)]
+```
+
 If `HEALTHCHECK_URL` is set, the script pings it on success and pings `<url>/fail` on failure.
 
 ## seen_ids.json
@@ -100,6 +109,8 @@ Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if
 
 ### 2026-12-26
 
+- Failure alerts: new format (bold title, code block with UTC time, error and stack / last API error), and an optional
+  `ALERT_BOT_TOKEN` so they can go to a different group than the posts.
 - Accounts (server list): added BlockBeatsAsia, PANewsCN, Foresight_News, TechFlowPost (Chinese crypto media),
   scottmelker, CryptoSlate, CoinGapeMedia. No overlap with the existing list. 151 accounts.
 

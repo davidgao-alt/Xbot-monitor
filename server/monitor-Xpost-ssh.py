@@ -1,10 +1,12 @@
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
 import sys
 import time
+import traceback
 import requests
 
 from datetime import datetime, timedelta, timezone
@@ -35,8 +37,10 @@ SOCIALDATA_API_KEY = ENV["SOCIALDATA_API_KEY"]
 TG_BOT_TOKEN = ENV["TG_BOT_TOKEN"]
 TG_CHAT_ID = ENV["TG_CHAT_ID"]
 
-# Failure alerts go here (defaults to the push group)
+# Failure alerts go here (defaults to the push group / push bot).
+# ALERT_BOT_TOKEN is needed when the alert group has a different bot.
 ALERT_CHAT_ID = ENV.get("ALERT_CHAT_ID") or TG_CHAT_ID
+ALERT_BOT_TOKEN = ENV.get("ALERT_BOT_TOKEN") or TG_BOT_TOKEN
 
 # Optional healthchecks.io ping URL; empty = disabled
 HEALTHCHECK_URL = ENV.get("HEALTHCHECK_URL", "")
@@ -247,6 +251,10 @@ class InsufficientBalance(Exception):
 SD_BASE = "https://api.socialdata.tools"
 
 
+# Last SocialData error, shown in failure alerts
+LAST_SD_ERROR = ""
+
+
 def sd_get(path, params, label):
     """
     GET a SocialData endpoint with retries.
@@ -254,6 +262,7 @@ def sd_get(path, params, label):
     Returns the parsed JSON on success, None on failure.
     Raises InsufficientBalance on HTTP 402.
     """
+    global LAST_SD_ERROR
 
     for attempt in range(3):
 
@@ -267,6 +276,8 @@ def sd_get(path, params, label):
 
             if r.status_code == 200:
                 return r.json()
+
+            LAST_SD_ERROR = f"HTTP {r.status_code}: {r.text[:300]}\n    at GET {path} [{label}]"
 
             # Balance insufficient -> abort the whole run
             if r.status_code == 402:
@@ -297,6 +308,7 @@ def sd_get(path, params, label):
         except requests.RequestException as e:
             wait = 3 * (attempt + 1)
             print(f"[SD NETWORK ERROR] {label}: {e}")
+            LAST_SD_ERROR = f"{type(e).__name__}: {str(e)[:300]}\n    at GET {path} [{label}]"
             time.sleep(wait)
 
     print(f"[SD FAILED] {label}")
@@ -570,10 +582,10 @@ def normalize_tweet(tweet, monitored_account):
 # TELEGRAM
 # =========================================================
 
-def send_to_tg(message, chat_id=None):
+def send_to_tg(message, chat_id=None, bot_token=None, parse_mode=None):
     url = (
         f"https://api.telegram.org/"
-        f"bot{TG_BOT_TOKEN}/sendMessage"
+        f"bot{bot_token or TG_BOT_TOKEN}/sendMessage"
     )
 
     # Telegram message hard limit is around 4096 chars.
@@ -586,6 +598,8 @@ def send_to_tg(message, chat_id=None):
         "text": message,
         "disable_web_page_preview": True
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
 
     for attempt in range(3):
 
@@ -636,9 +650,42 @@ def send_to_tg(message, chat_id=None):
 # ALERTS / HEALTHCHECK
 # =========================================================
 
-def alert(text):
+def format_stack(exc):
+    """Exception as "Type: message" plus "at func (file:line)" lines, innermost first."""
+    lines = [f"{type(exc).__name__}: {exc}"]
+    for fr in reversed(traceback.extract_tb(exc.__traceback__)[-6:]):
+        lines.append(f"    at {fr.name} ({fr.filename}:{fr.lineno})")
+    return "\n".join(lines)
+
+
+def format_alert(text, stack=""):
+    """Bold title + code block (Telegram HTML)."""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    body = f"[{ts}] [Production] High X Monitor Error: {text}"
+    if stack:
+        body += f"\nStack: {stack}"
+    for secret in (SOCIALDATA_API_KEY, TG_BOT_TOKEN, ALERT_BOT_TOKEN):
+        if len(secret) > 8:
+            body = body.replace(secret, "***")
+    # Cut before escaping, so the message limit never splits a tag or entity
+    if len(html.escape(body, quote=False)) > 3800:
+        while len(html.escape(body, quote=False)) > 3800:
+            body = body[:-100]
+        body += "\n...[truncated]"
+    return (
+        "\U0001F6A8 <b>High X Monitor Error Detected</b>\n"
+        f"<pre>{html.escape(body, quote=False)}</pre>"
+    )
+
+
+def alert(text, stack=""):
     print(f"[ALERT] {text}")
-    send_to_tg(f"[X monitor] {text}", chat_id=ALERT_CHAT_ID)
+    send_to_tg(
+        format_alert(text, stack),
+        chat_id=ALERT_CHAT_ID,
+        bot_token=ALERT_BOT_TOKEN,
+        parse_mode="HTML"
+    )
 
 
 def ping_healthcheck(fail=False, body=""):
@@ -1009,13 +1056,13 @@ def main():
     try:
         summary, problems = run(pending_only=pending_only)
 
-    except InsufficientBalance:
-        alert("SocialData balance insufficient (HTTP 402). Run aborted, please top up.")
+    except InsufficientBalance as e:
+        alert("SocialData balance insufficient (HTTP 402). Run aborted, please top up.", format_stack(e))
         ping_healthcheck(fail=True, body="SocialData 402")
         sys.exit(1)
 
     except Exception as e:
-        alert(f"Run crashed: {type(e).__name__}: {e}")
+        alert(f"Run crashed: {e}", format_stack(e))
         ping_healthcheck(fail=True, body=f"{type(e).__name__}: {e}")
         raise
 
@@ -1023,7 +1070,7 @@ def main():
         return
 
     if problems:
-        alert("\n".join(problems))
+        alert("\n".join(problems), LAST_SD_ERROR if any("account" in p for p in problems) else "")
         ping_healthcheck(fail=True, body=summary + "\n" + "\n".join(problems))
     elif not pending_only:
         ping_healthcheck(body=summary)
