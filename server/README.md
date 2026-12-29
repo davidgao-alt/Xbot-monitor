@@ -49,7 +49,7 @@ successful run in the last 20h. Otherwise it fetches only the pending accounts (
 (no API calls, no log output) when there are none. A file lock (`monitor.lock`)
 keeps two runs from overlapping.
 
-Typical daily usage with the search default: ~154 requests, 1,000-1,500 posts returned (about $0.28/day at $0.0002
+Typical daily usage with the search default: ~152 requests, 1,000-1,500 posts returned (about $0.28/day at $0.0002
 per post), 30-50 Telegram messages. A day served by the timeline fallback costs about $0.6: a timeline page always
 holds ~20 posts, older ones included, and those are dropped locally (~2,900 posts/day).
 
@@ -125,7 +125,9 @@ Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if
 ### 2026-12-29
 
 - Accounts (server list): reordered so TRON and large English accounts are sent first and Chinese-language accounts last
-  (see "Send order"). Same 154 accounts, script unchanged.
+  (see "Send order"). Script unchanged.
+- Removed Dagnum_PI (account no longer exists) and messaricrypto (handle no longer Messari's, no posts). Replaced
+  USDT0_to with TENET_Network (rebrand). 152 accounts.
 
 ### 2026-12-28
 
