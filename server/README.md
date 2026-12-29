@@ -86,6 +86,21 @@ Format: `{"<post id>": <first-sent unix timestamp>, ...}`. Entries older than `S
 start of each run. The old plain-list format is still read; its entries are migrated with the current time, so nothing
 is pruned early. The previous version of the script can still read the new format (it iterates the keys).
 
+## Send order
+
+Posts are sent account by account, in the order of `accounts.json`; the file order is the push order. Current grouping
+(insert new accounts into their group instead of appending them):
+
+1. Pinned: trondao, justinsuntron, Cointelegraph, lookonchain
+2. TRON ecosystem official accounts
+3. Large English media / data accounts (100k+ followers)
+4. Large English KOLs (100k+ followers)
+5. Other English accounts (exchanges, wallets, projects, general outlets, smaller accounts)
+6. Chinese-language accounts
+
+Groups 3-5 are sorted by follower count. An account whose fetch fails and is recovered by the end-of-run retry is sent
+last that day.
+
 ## Setup
 
 ```bash
@@ -106,6 +121,11 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2026-12-29
+
+- Accounts (server list): reordered so TRON and large English accounts are sent first and Chinese-language accounts last
+  (see "Send order"). Same 154 accounts, script unchanged.
 
 ### 2026-12-28
 
