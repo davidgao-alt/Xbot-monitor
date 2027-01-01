@@ -32,9 +32,16 @@ Runs once a day from cron (plus no-op retry entries, see below). For every accou
    directly before or after it, so `tron` also matches `#TRON` and `$TRON` but not `electronic`.
    Posts that don't match are written to the log as `[NOHIT] <account> | <link> | <text>`, so keyword changes
    can be checked against real data.
-4. Send each match to Telegram as its own message. A post ID is recorded in `seen_ids.json` only after it was delivered.
+4. Keep only Chinese and English posts (for retweets, judged on the original post). Others are logged as
+   `[LANG SKIP] <account> | <link> | <X label> (<reason>) | <text>` and counted in `RUN SUMMARY`.
+   - More than 30% of the letters in another script (Thai, Japanese kana, Hangul, Arabic, Cyrillic ...): skipped.
+   - Latin script with a non-English X label (`lang`): skipped only if it has 5+ words and under 12% of them are common
+     English words. X's label is not used alone because it marks short Chinese posts as `ja` and some English ones as
+     `da`, `fr`, `et`.
+   - Links, emoji or a few words only: kept.
+5. Send each match to Telegram as its own message. A post ID is recorded in `seen_ids.json` only after it was delivered.
    Retweets are de-duplicated by the original post ID.
-5. A match whose text is the same as an already-sent post (t.co links removed, whitespace and case ignored)
+6. A match whose text is the same as an already-sent post (t.co links removed, whitespace and case ignored)
    is skipped and logged as `[TEXT DUP]`. Its hash is stored in `seen_ids.json` as `text:<sha1>`.
 
 The window is 25h, not 24h, so that cron start-time jitter can't drop posts at the boundary; the extra hour is
@@ -121,6 +128,10 @@ crontab (server timezone is Asia/Hong_Kong):
 Paths are fixed in the script (`BASE_DIR = "/root/tronbot"`); change it there if you deploy elsewhere.
 
 ## Changelog
+
+### 2027-01-02
+
+- Only Chinese and English posts are sent; posts in other languages are skipped and logged as `[LANG SKIP]`.
 
 ### 2026-12-29
 

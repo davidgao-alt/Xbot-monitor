@@ -7,6 +7,7 @@ import re
 import sys
 import time
 import traceback
+import unicodedata
 import requests
 
 from datetime import datetime, timedelta, timezone
@@ -156,6 +157,92 @@ def keyword_hit(text: str) -> bool:
                 return True
 
     return False
+
+
+# =========================================================
+# LANGUAGE FILTER (only Chinese and English posts are sent)
+# =========================================================
+
+# X language labels that say nothing about the language (links only,
+# emoji only, undetermined ...) or that are wanted
+LANG_KEEP_LABELS = {"", "en", "zh", "und", "zxx", "art", "qam", "qct", "qht", "qme", "qst"}
+
+# Share of letters in a foreign script (Thai, kana, Hangul, Arabic ...)
+# above which a post counts as foreign
+LANG_FOREIGN_SCRIPT_RATIO = 0.3
+
+# Latin-script posts: needs at least this many words to be judged, and
+# fewer than this share of common English words to count as foreign
+LANG_MIN_WORDS = 5
+LANG_MIN_ENGLISH_RATIO = 0.12
+
+ENGLISH_WORDS = set(
+    "the of and to in is for on with from by at it its this that these are were be been has have had will would "
+    "can could should now new not more most than then you your we our us their they them his how what why when where "
+    "who which just about into over after before up out all any one two first last next get just here there or if "
+    "but so do does did don't it's year years day days today week month million billion market price "
+    "launch launched live between through while during using use used across only also still even every".split()
+)
+
+
+def foreign_language(text: str, x_lang=None) -> str:
+    """
+    Returns "" if the post is Chinese or English (or can't be judged),
+    otherwise a short reason.
+
+    X's own label (x_lang) is not trusted alone: it marks short Chinese
+    posts as "ja" and English ones as "da", "fr", "et" ...
+    """
+    t = unicodedata.normalize("NFKC", text)
+    t = re.sub(r"^RT by @\w+:", " ", t)
+    t = re.sub(r"https?://\S+|[@#$]\w+", " ", t)
+
+    han = kana = latin = other = 0
+    for ch in t:
+        if not ch.isalpha():
+            continue
+        if ch.isascii():
+            latin += 1
+            continue
+        name = unicodedata.name(ch, "")
+        if name.startswith("LATIN"):
+            latin += 1
+        elif name.startswith("CJK"):
+            han += 1
+        elif name.startswith(("HIRAGANA", "KATAKANA")):
+            kana += 1
+        else:
+            other += 1
+
+    total = han + kana + latin + other
+    if not total:
+        return ""
+
+    # Kanji mixed with kana is Japanese, not Chinese
+    foreign = other + kana
+    if kana > 0.15 * (han + kana):
+        foreign += han
+        han = 0
+
+    if foreign > LANG_FOREIGN_SCRIPT_RATIO * total:
+        return "script"
+
+    x_lang = (x_lang or "").lower()
+    if x_lang in LANG_KEEP_LABELS or x_lang.startswith("zh") or han > 0.2 * total:
+        return ""
+
+    # Latin script with a foreign label: foreign unless it reads as English.
+    # Tickers and brand names (USDT, reUSD) are not counted as words.
+    words = [
+        w.lower() for w in re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)?", t)
+        if len(w) == 1 or w[1:].islower()
+    ]
+    if len(words) < LANG_MIN_WORDS:
+        return ""
+    english = sum(w.replace("’", "'") in ENGLISH_WORDS for w in words)
+    if english < LANG_MIN_ENGLISH_RATIO * len(words):
+        return x_lang
+    return ""
 
 
 # =========================================================
@@ -516,6 +603,8 @@ def normalize_tweet(tweet, monitored_account):
         or ""
     )
 
+    lang = tweet.get("lang")
+
     # Native retweet handling
     retweeted = tweet.get("retweeted_status")
 
@@ -531,6 +620,8 @@ def normalize_tweet(tweet, monitored_account):
             or retweeted.get("text")
             or text
         )
+
+        lang = retweeted.get("lang") or lang
 
         original_user = (
             retweeted.get("user", {}).get("screen_name")
@@ -574,6 +665,7 @@ def normalize_tweet(tweet, monitored_account):
         "dedupe_id": dedupe_id,
         "dt": dt,
         "text": text,
+        "lang": lang,
         "link": x_link
     }
 
@@ -774,13 +866,14 @@ def run(pending_only=False):
     total_sent = 0
     total_duplicates = 0
     total_text_duplicates = 0
+    total_foreign = 0
     total_tg_failed = 0
     failed_accounts = []
     recovered_accounts = []
 
     def process(acc, tweets, cutoff):
         nonlocal total_api_tweets, total_checked, total_hits, total_sent
-        nonlocal total_duplicates, total_text_duplicates, total_tg_failed
+        nonlocal total_duplicates, total_text_duplicates, total_foreign, total_tg_failed
 
         total_api_tweets += len(tweets)
 
@@ -840,6 +933,15 @@ def run(pending_only=False):
                 # Log non-matching posts so keywords can be evaluated later
                 one_line = " ".join(text.split())[:280]
                 print(f"[NOHIT] {acc} | {item['link']} | {one_line}")
+                continue
+
+            # Only Chinese and English posts are sent
+            foreign = foreign_language(text, item["lang"])
+
+            if foreign:
+                total_foreign += 1
+                one_line = " ".join(text.split())[:280]
+                print(f"[LANG SKIP] {acc} | {item['link']} | {item['lang']} ({foreign}) | {one_line}")
                 continue
 
             # Same content already sent (e.g. repeated quote posts)
@@ -953,6 +1055,7 @@ def run(pending_only=False):
         f"Tweets checked: {total_checked}",
         f"Duplicates skipped: {total_duplicates}",
         f"Same-text duplicates skipped: {total_text_duplicates}",
+        f"Other-language posts skipped: {total_foreign}",
         f"Keyword hits: {total_hits}",
         f"Telegram sent: {total_sent}",
         f"Telegram failed: {total_tg_failed}",
